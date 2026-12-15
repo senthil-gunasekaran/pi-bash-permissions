@@ -212,6 +212,17 @@ node --test --experimental-strip-types index.test.ts 2>&1 | tail -8
 
 Expect `# fail 0`. (On Node ≥ 23.6 the `--experimental-strip-types` flag is optional.)
 
+## Secret scanning (dev tooling)
+
+Python is used only for dev tooling, managed with [uv](https://docs.astral.sh/uv/).
+The extension itself needs no Python.
+
+```bash
+uv sync                                              # create .venv with dev tools
+uv run detect-secrets scan --baseline .secrets.baseline
+uv run detect-secrets audit .secrets.baseline        # review any new findings
+```
+
 ---
 
 ## Troubleshooting
