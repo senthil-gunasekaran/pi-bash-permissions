@@ -17,12 +17,18 @@ When the agent wants to run something that isn't allowlisted, Pi shows a prompt:
 
   ls && rm -rf build
 
+What each part does:
+  • ls — list files and folders
+  • rm -rf build — delete files or folders (recursive, forced)
+
 Approval needed because:
   • not in allowlist: rm -rf build
 
-> Allow once
-  Always allow
-  Deny
+→ Allow once    run it this time only
+  Always allow  pick a rule to save, then run it
+  Deny          block it and tell the agent you said no
+
+↑↓ choose  enter select  esc deny
 ```
 
 | Choice | Effect |
@@ -30,10 +36,45 @@ Approval needed because:
 | **Allow once** | Runs this command, this time only. |
 | **Always allow** | You pick a rule (e.g. `rm -rf build`, `rm -rf`, or `rm`), it's saved to your allowlist, and the command runs. |
 | **Deny** | Blocks the command. The agent is told `User denied: <command>` so it can adjust. |
-| **View full command** | Only shown when the preview was shortened. Opens the whole command read-only (edits are ignored), then returns to the prompt. |
 
-Long commands are shortened so the choices stay on screen: at most 12 lines (first 9, a
-`… (N more lines) …` marker, last 2), lines cut at 160 characters, and at most 6 reasons.
+**What each part does.** Every part of the command (split on `&&`, `||`, `;`, `|`) gets a
+one-line, plain-language explanation from a built-in list of common commands and subcommands
+(`git push`, `terraform apply`, `uv sync`, …). Risky flags are called out, e.g. `(recursive, forced)`,
+`(edits files in place)`, `(auto-confirms)`. Wrappers such as `sudo` and `timeout` explain the
+command they run. Unknown commands say so. The explanation is a reading aid only: it never changes
+what gets approved.
+
+**Scrolling.** The full command is always shown, never shortened. When the prompt is taller than
+the terminal, the top part scrolls while the choices stay put at the bottom:
+
+| Key | Action |
+|---|---|
+| `↑` / `↓` | Move between choices |
+| `PgUp` / `PgDn` | Scroll a page |
+| `Shift+↑` / `Shift+↓` | Scroll one line |
+| `Home` / `End` | Jump to the top / bottom |
+| `Enter` | Select |
+| `Esc` | Deny (in the rule picker: go back) |
+
+A `── ↑ 8 more above · ↓ 3 more below ──` line shows where you are.
+
+**Picking a rule, and going back.** After **Always allow**, each candidate rule has a one-line note
+on what it would allow:
+
+```
+Rule to add for:
+
+  unset VIRTUAL_ENV
+  • remove a shell variable or function
+
+→ unset VIRTUAL_ENV  only this exact command (extra arguments also allowed)
+  unset              every "unset" command, with any arguments
+  ← Back             return to Allow once / Always allow / Deny
+  Cancel (deny)      block this command
+```
+
+**← Back** (or `Esc`) returns to the Allow once / Always allow / Deny prompt, so you can still pick
+**Allow once** instead. When a command needs several rules, Back steps to the previous rule.
 
 "Always allow" is only offered when a rule would actually help. It is **not** offered for
 mutating GCP commands, protected projects, or risky shell constructs (see below).
@@ -67,7 +108,6 @@ You should end up with:
 ~/.pi/agent/extensions/bash-permissions/
 ├── index.ts                  # the extension (Pi loads this automatically)
 ├── index.test.ts             # tests
-├── permissions.example.json  # starter config
 └── README.md
 ```
 
@@ -77,8 +117,28 @@ You should end up with:
 ### 3. Create your allowlist
 
 ```bash
-cp ~/.pi/agent/extensions/bash-permissions/permissions.example.json ~/.pi/agent/permissions.json
+[ -e ~/.pi/agent/permissions.json ] || cat > ~/.pi/agent/permissions.json <<'EOF'
+{
+  "allow": [
+    "git status",
+    "git diff",
+    "git log",
+    "ls",
+    "pwd",
+    "npm test",
+    "gcloud projects list",
+    "gcloud config list",
+    "gcloud auth list",
+    "gcloud compute instances"
+  ],
+  "gcp": {
+    "protectedProjects": ["acme-prod"]
+  }
+}
+EOF
 ```
+
+(The `[ -e … ] ||` guard keeps an existing allowlist from being overwritten.)
 
 Then edit `~/.pi/agent/permissions.json` (see [Configuration](#configuration)). Set
 `protectedProjects` to the team's production GCP projects.

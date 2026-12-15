@@ -63,6 +63,8 @@ export interface Evaluation {
 	/** True only when adding allowlist rules would let this exact command run unprompted. */
 	allowAlways: boolean;
 	reasons: string[];
+	/** Every parsed segment, in order (used to explain the command). */
+	segments: string[][];
 	unmatchedSegments: string[][];
 	gcp: GcpTarget[];
 }
@@ -707,66 +709,611 @@ export function evaluateCommand(
 		needsApproval,
 		allowAlways: needsApproval && ruleCanFix && unmatched.length > 0,
 		reasons,
+		segments: parsed.segments,
 		unmatchedSegments: unmatched,
 		gcp,
 	};
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Prompt formatting
+// Command explanations (one line per segment, offline, no Pi imports)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** What a command does, keyed by command name. Short, lowercase, one line. */
+const COMMAND_INFO: Record<string, string> = {
+	// files & directories
+	ls: "list files and folders",
+	ll: "list files and folders (long format)",
+	cd: "change the current directory",
+	pwd: "print the current directory", // pragma: allowlist secret
+	cat: "print file contents",
+	less: "page through a file",
+	more: "page through a file",
+	head: "print the first lines of a file",
+	tail: "print the last lines of a file",
+	wc: "count lines, words and bytes",
+	cp: "copy files or folders",
+	mv: "move or rename files or folders",
+	rm: "delete files or folders",
+	rmdir: "delete empty folders",
+	mkdir: "create folders",
+	touch: "create a file or update its timestamp",
+	ln: "create a link to a file",
+	chmod: "change file permissions",
+	chown: "change file owner",
+	find: "search for files by name or attributes",
+	fd: "search for files by name",
+	tree: "show a folder tree",
+	du: "show disk usage of files or folders",
+	df: "show free disk space",
+	stat: "show file details",
+	file: "detect a file's type",
+	realpath: "print the absolute path of a file",
+	basename: "strip the folder part of a path",
+	dirname: "strip the file name from a path",
+	readlink: "print where a link points",
+	open: "open a file or URL with the default app (macOS)",
+	tar: "create or extract tar archives",
+	zip: "create zip archives",
+	unzip: "extract zip archives",
+	gzip: "compress files",
+	gunzip: "decompress .gz files",
+	rsync: "sync files between folders or machines",
+	scp: "copy files to or from a remote machine",
+	// text processing
+	grep: "search text for a pattern",
+	rg: "search text for a pattern (ripgrep)",
+	ag: "search text for a pattern",
+	sed: "edit text with patterns (can rewrite files with -i)",
+	awk: "process text by columns",
+	cut: "extract columns from text",
+	sort: "sort lines",
+	uniq: "remove or count duplicate lines",
+	tr: "translate or delete characters",
+	diff: "compare files line by line",
+	jq: "query or transform JSON",
+	yq: "query or transform YAML",
+	xxd: "show a hex dump",
+	column: "format text into columns",
+	tee: "copy input to a file and the screen",
+	// shell builtins & helpers
+	echo: "print text",
+	printf: "print formatted text",
+	export: "set an environment variable for later commands",
+	unset: "remove a shell variable or function",
+	set: "change shell options or variables",
+	alias: "define a command shortcut",
+	which: "show where a command lives",
+	type: "show how a command name is resolved",
+	whereis: "locate a command's files",
+	true: "do nothing, succeed",
+	false: "do nothing, fail",
+	test: "check a condition",
+	"[": "check a condition",
+	sleep: "wait for a number of seconds",
+	date: "print the date and time",
+	whoami: "print the current user",
+	id: "print user and group ids",
+	hostname: "print the machine name",
+	uname: "print system information",
+	env: "print environment variables, or run a command with changed ones",
+	printenv: "print environment variables",
+	history: "show shell history",
+	clear: "clear the terminal",
+	read: "read a line of input",
+	exit: "exit the shell",
+	man: "show a command's manual",
+	// processes & system
+	ps: "list running processes",
+	top: "show live process usage",
+	htop: "show live process usage",
+	kill: "send a signal to a process (usually stop it)",
+	pkill: "stop processes by name",
+	killall: "stop processes by name",
+	lsof: "list open files and ports",
+	sudo: "run a command as root",
+	launchctl: "manage macOS services",
+	systemctl: "manage system services",
+	defaults: "read or write macOS settings",
+	// network
+	curl: "transfer data from or to a URL",
+	wget: "download files from URLs",
+	ssh: "open a shell on a remote machine",
+	ping: "check that a host is reachable",
+	dig: "look up DNS records",
+	nslookup: "look up DNS records",
+	nc: "open raw network connections",
+	// languages & runtimes
+	python: "run Python (a script or inline code)",
+	python3: "run Python (a script or inline code)",
+	node: "run JavaScript with Node.js",
+	deno: "run JavaScript/TypeScript with Deno",
+	bun: "run JavaScript/TypeScript with Bun",
+	ruby: "run Ruby",
+	perl: "run Perl",
+	java: "run a Java program",
+	bash: "run a bash shell or script",
+	sh: "run a shell or script",
+	zsh: "run a zsh shell or script",
+	make: "run build targets from a Makefile",
+	// package & project tools
+	npm: "Node.js package manager",
+	npx: "run a Node.js package's command (may download it)",
+	pnpm: "Node.js package manager",
+	yarn: "Node.js package manager",
+	pip: "Python package installer",
+	pip3: "Python package installer",
+	pipx: "install and run Python apps",
+	uv: "Python project and package manager",
+	uvx: "run a Python tool (may download it)",
+	poetry: "Python project manager",
+	brew: "Homebrew package manager",
+	mise: "manage tool versions",
+	cargo: "Rust build tool and package manager",
+	go: "Go build tool",
+	// dev tools
+	git: "version control",
+	gh: "GitHub CLI",
+	docker: "manage containers",
+	kubectl: "manage Kubernetes clusters",
+	helm: "manage Kubernetes packages",
+	terraform: "manage infrastructure as code",
+	tofu: "manage infrastructure as code (OpenTofu)",
+	gcloud: "Google Cloud CLI",
+	bq: "BigQuery CLI",
+	gsutil: "Google Cloud Storage CLI",
+	aws: "AWS CLI",
+	az: "Azure CLI",
+	pi: "the pi coding agent",
+	"detect-secrets": "scan files for secrets", // pragma: allowlist secret
+	pytest: "run Python tests",
+	ruff: "lint or format Python code",
+	black: "format Python code",
+	mypy: "type-check Python code",
+	tsc: "type-check or compile TypeScript",
+	eslint: "lint JavaScript/TypeScript",
+	prettier: "format code",
+	code: "open VS Code",
+	vim: "edit a file in Vim",
+	nano: "edit a file in nano",
+	xargs: "run a command once per input item",
+	timeout: "run a command with a time limit",
+	nohup: "run a command that keeps going after logout",
+	time: "run a command and time it",
+	watch: "re-run a command repeatedly",
+	for: "start a shell loop",
+	while: "start a shell loop",
+	do: "loop body (part of a for/while loop)",
+	done: "end of a shell loop",
+	if: "start a shell condition",
+	then: "condition body (part of an if)",
+	fi: "end of a shell condition",
+};
+
+/** Subcommand descriptions, keyed by command then first subcommand word. */
+const SUBCOMMAND_INFO: Record<string, Record<string, string>> = {
+	git: {
+		status: "show changed files",
+		diff: "show changes",
+		log: "show commit history",
+		show: "show a commit or file at a revision",
+		blame: "show who last changed each line",
+		branch: "list, create or delete branches",
+		checkout: "switch branches or restore files",
+		switch: "switch branches",
+		restore: "restore files (can discard changes)",
+		add: "stage changes for commit",
+		commit: "record staged changes",
+		push: "upload commits to the remote",
+		pull: "download and merge remote changes",
+		fetch: "download remote changes (no merge)",
+		merge: "merge another branch",
+		rebase: "replay commits on another base (rewrites history)",
+		reset: "move HEAD (can discard changes)",
+		revert: "undo a commit with a new commit",
+		stash: "shelve local changes",
+		clone: "copy a repository",
+		init: "create a repository",
+		remote: "manage remotes",
+		tag: "list or create tags",
+		clean: "delete untracked files",
+		rm: "delete files and stage the removal",
+		mv: "move or rename tracked files",
+		config: "read or change git settings",
+		"cherry-pick": "copy a commit onto this branch",
+		"rev-parse": "resolve revision names",
+		"ls-files": "list tracked files",
+		grep: "search tracked files",
+	},
+	gh: {
+		pr: "work with pull requests",
+		issue: "work with issues",
+		repo: "work with repositories",
+		run: "work with Actions runs",
+		workflow: "work with Actions workflows",
+		release: "work with releases",
+		api: "call the GitHub API",
+		auth: "manage GitHub login",
+		search: "search GitHub",
+	},
+	npm: {
+		install: "install dependencies",
+		i: "install dependencies",
+		ci: "clean-install dependencies from the lockfile",
+		test: "run the project's tests",
+		run: "run a package.json script",
+		start: "run the start script",
+		publish: "publish the package to the registry",
+		uninstall: "remove a dependency",
+		update: "update dependencies",
+		ls: "list installed packages",
+		view: "show package info",
+		audit: "check dependencies for vulnerabilities",
+	},
+	uv: {
+		sync: "install the locked dependencies into .venv",
+		lock: "update uv.lock",
+		add: "add a dependency",
+		remove: "remove a dependency",
+		run: "run a command in the project environment",
+		init: "create a project",
+		venv: "create a virtual environment",
+		pip: "pip-compatible package commands",
+		tool: "manage Python tools",
+		python: "manage Python versions",
+		build: "build the package",
+		publish: "upload the package",
+		version: "show or change the project version",
+	},
+	terraform: {
+		init: "download providers and set up the backend",
+		validate: "check configuration syntax",
+		fmt: "format configuration files",
+		plan: "preview infrastructure changes",
+		apply: "change real infrastructure",
+		destroy: "delete real infrastructure",
+		test: "run configuration tests",
+		import: "bring existing resources under management",
+		state: "inspect or edit state",
+		output: "show output values",
+		show: "show state or a plan",
+		workspace: "manage workspaces",
+	},
+	docker: {
+		ps: "list containers",
+		images: "list images",
+		build: "build an image",
+		run: "start a new container",
+		exec: "run a command inside a container",
+		logs: "show container logs",
+		stop: "stop containers",
+		rm: "delete containers",
+		rmi: "delete images",
+		pull: "download an image",
+		push: "upload an image",
+		compose: "manage multi-container apps",
+		system: "manage Docker (prune can delete data)",
+	},
+	kubectl: {
+		get: "list resources",
+		describe: "show resource details",
+		logs: "show pod logs",
+		apply: "create or update resources",
+		delete: "delete resources",
+		exec: "run a command in a pod",
+		edit: "edit a live resource",
+		scale: "change replica count",
+		rollout: "manage deployments",
+		"port-forward": "forward a local port to a pod",
+		config: "manage kubeconfig",
+	},
+	brew: {
+		install: "install a package",
+		uninstall: "remove a package",
+		upgrade: "upgrade packages",
+		update: "update Homebrew itself",
+		list: "list installed packages",
+		info: "show package info",
+		search: "search packages",
+	},
+	pip: {
+		install: "install packages",
+		uninstall: "remove packages",
+		list: "list installed packages",
+		show: "show package info",
+		freeze: "print installed packages",
+	},
+	cargo: {
+		build: "build the project",
+		run: "build and run the project",
+		test: "run tests",
+		check: "type-check the project",
+		add: "add a dependency",
+		install: "install a binary",
+	},
+	go: {
+		build: "build packages",
+		run: "build and run a program",
+		test: "run tests",
+		get: "add or update a dependency",
+		install: "install a binary",
+		mod: "manage modules",
+		vet: "check code for mistakes",
+		fmt: "format code",
+	},
+};
+SUBCOMMAND_INFO.pip3 = SUBCOMMAND_INFO.pip;
+SUBCOMMAND_INFO.tofu = SUBCOMMAND_INFO.terraform;
+SUBCOMMAND_INFO.pnpm = SUBCOMMAND_INFO.npm;
+
+/** Wrappers that run another command; explained as "<what it does>: <inner command>". */
+const WRAPPER_INFO: Record<string, string> = {
+	sudo: "as root",
+	doas: "as root",
+	env: "with changed environment",
+	nohup: "ignoring hangups",
+	time: "timed",
+	command: "bypassing aliases",
+	nice: "at lower priority",
+	timeout: "with a time limit",
+	xargs: "once per input item",
+	watch: "repeatedly",
+	caffeinate: "keeping the Mac awake",
+	exec: "replacing the shell",
+};
+/** Wrappers whose first non-flag argument is a value, not the inner command. */
+const WRAPPER_TAKES_VALUE = new Set(["timeout"]);
+
+/** Notes for risky or notable flags, appended in parentheses. */
+function flagNotes(cmd: string, args: string[]): string[] {
+	const notes: string[] = [];
+	const shortFlags = args.filter((a) => /^-[A-Za-z]+$/.test(a)).join("");
+	const has = (...names: string[]) => names.some((n) => args.includes(n));
+	if (cmd === "rm" || cmd === "cp" || cmd === "chmod" || cmd === "chown") {
+		if (/[rR]/.test(shortFlags) || has("--recursive")) notes.push("recursive");
+	}
+	if (cmd === "rm" || cmd === "cp" || cmd === "mv" || cmd === "ln") {
+		if (shortFlags.includes("f") || has("--force")) notes.push("forced");
+	}
+	if (cmd === "sed" && (shortFlags.includes("i") || args.some((a) => a.startsWith("--in-place")))) notes.push("edits files in place");
+	if (cmd === "git" && has("--force", "-f", "--force-with-lease")) notes.push("forced");
+	if (cmd === "git" && args[0] === "reset" && has("--hard")) notes.push("discards local changes");
+	if (cmd === "git" && args[0] === "clean" && /[fdx]/.test(shortFlags)) notes.push("deletes files");
+	if (cmd === "curl" && has("-X", "--request", "-d", "--data", "--data-raw", "-F", "--form", "-T", "--upload-file")) notes.push("sends data");
+	if ((cmd === "curl" || cmd === "wget") && has("-o", "-O", "--output")) notes.push("writes a file");
+	if ((cmd === "python" || cmd === "python3" || cmd === "node") && has("-c", "-e", "-")) notes.push("inline code");
+	if (has("-y", "--yes", "-auto-approve", "--auto-approve")) notes.push("auto-confirms");
+	return notes;
+}
+
+const firstNonFlag = (args: string[]) => args.find((a) => !a.startsWith("-"));
+
+/** One-line, plain-language description of a single command segment. */
+export function explainSegment(tokens: string[], depth = 0): string {
+	const first = firstCommandIndex(tokens);
+	const assigned = tokens.slice(0, first).map((t) => t.slice(0, t.indexOf("=")));
+	if (first >= tokens.length) {
+		return assigned.length > 0 ? `set shell variable${assigned.length > 1 ? "s" : ""} ${assigned.join(", ")}` : "empty command";
+	}
+	const withVars = assigned.length > 0 ? ` (with ${assigned.join(", ")} set)` : "";
+	const cmd = commandName(tokens[first]);
+	const args = tokens.slice(first + 1);
+
+	// Wrappers: describe the inner command too (best effort, display only).
+	if (WRAPPER_INFO[cmd] && depth < 3) {
+		let k = 0;
+		while (k < args.length && (args[k].startsWith("-") || ASSIGNMENT.test(args[k]))) k++;
+		if (WRAPPER_TAKES_VALUE.has(cmd)) k++;
+		const inner = args.slice(k);
+		if (inner.length > 0) return `run ${WRAPPER_INFO[cmd]}: ${explainSegment(inner, depth + 1)}${withVars}`;
+	}
+
+	let base: string;
+	if (isGcpTool(cmd)) {
+		const words = args.filter((a) => !a.startsWith("-")).slice(0, 3).join(" ");
+		const cls = classifyGcpCommand([cmd, ...args]);
+		const kind = cls?.kind === "read-only" ? "read-only" : "may change cloud resources";
+		base = `${COMMAND_INFO[cmd]}${words ? `: ${words}` : ""} (${kind})`;
+	} else {
+		const sub = firstNonFlag(args);
+		const subInfo = sub !== undefined ? SUBCOMMAND_INFO[cmd]?.[sub] : undefined;
+		const info = COMMAND_INFO[cmd];
+		if (subInfo) base = `${info ?? cmd}: ${subInfo}`;
+		else if (info) base = info;
+		else return `"${cmd}": no built-in description (try: man ${cmd})${withVars}`;
+	}
+	const notes = flagNotes(cmd, args);
+	return `${base}${notes.length > 0 ? ` (${notes.join(", ")})` : ""}${withVars}`;
+}
+
+const EXPLAIN_SEGMENT_WIDTH = 40;
+
+/** "<segment> — <explanation>", one line per segment. */
+export function explainLines(segments: string[][]): string[] {
+	return segments.map((tokens) => {
+		const text = tokens.join(" ").replace(/\s+/g, " ");
+		const shown = text.length > EXPLAIN_SEGMENT_WIDTH ? `${text.slice(0, EXPLAIN_SEGMENT_WIDTH - 1)}…` : text;
+		return `${shown} — ${explainSegment(tokens)}`;
+	});
+}
+
+/** One-line hint for an "Always allow" rule candidate. */
+export function describeRule(rule: string, tokens: string[]): string {
+	const words = normalizeWhitespace(rule).split(" ");
+	if (words.length === tokens.length) return "only this exact command (extra arguments also allowed)";
+	if (words.length === 1) return `every "${rule}" command, with any arguments`;
+	return `every command starting with "${rule}"`;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Prompt screens and approval flow (pure; the TUI renders the Screen)
 // ─────────────────────────────────────────────────────────────────────────────
 
 export const CHOICE_ALLOW_ONCE = "Allow once";
 export const CHOICE_ALWAYS = "Always allow";
 export const CHOICE_DENY = "Deny";
+export const CHOICE_BACK = "← Back";
+export const CHOICE_CANCEL_RULE = "Cancel (deny)";
 
-export const CHOICE_VIEW_FULL = "View full command";
+export type LineStyle = "title" | "heading" | "muted" | "warning" | "error" | "code";
 
-/** Max command lines shown in the prompt, so the choices stay on screen. */
-export const PREVIEW_MAX_LINES = 12;
-/** Max characters per shown command line. */
-export const PREVIEW_MAX_WIDTH = 160;
-/** Max approval reasons listed before collapsing. */
-const PREVIEW_MAX_REASONS = 6;
-
-export function isCommandTruncated(command: string): boolean {
-	const lines = command.split("\n");
-	return lines.length > PREVIEW_MAX_LINES || lines.some((l) => l.length > PREVIEW_MAX_WIDTH);
+export interface ScreenLine {
+	text: string;
+	style?: LineStyle;
+	/** Never wrap: keep it on one line and cut it at the screen edge. */
+	oneLine?: boolean;
 }
+
+export interface Choice {
+	label: string;
+	/** One-line explanation shown next to the label. */
+	hint?: string;
+}
+
+export interface Screen {
+	body: ScreenLine[];
+	choices: Choice[];
+	/** Label returned when the user presses Escape. */
+	escape: string;
+	escapeHint: string;
+}
+
+const MAIN_HINTS: Record<string, string> = {
+	[CHOICE_ALLOW_ONCE]: "run it this time only",
+	[CHOICE_ALWAYS]: "pick a rule to save, then run it",
+	[CHOICE_DENY]: "block it and tell the agent you said no",
+};
 
 export function promptChoices(e: Evaluation): string[] {
-	const base = e.allowAlways ? [CHOICE_ALLOW_ONCE, CHOICE_ALWAYS, CHOICE_DENY] : [CHOICE_ALLOW_ONCE, CHOICE_DENY];
-	return isCommandTruncated(e.command) ? [...base, CHOICE_VIEW_FULL] : base;
+	return e.allowAlways ? [CHOICE_ALLOW_ONCE, CHOICE_ALWAYS, CHOICE_DENY] : [CHOICE_ALLOW_ONCE, CHOICE_DENY];
 }
 
-function previewCommand(command: string): string[] {
-	const all = command.split("\n");
-	const clip = (l: string) => (l.length > PREVIEW_MAX_WIDTH ? `${l.slice(0, PREVIEW_MAX_WIDTH)} …` : l);
-	if (all.length <= PREVIEW_MAX_LINES) return all.map(clip);
-	const head = all.slice(0, PREVIEW_MAX_LINES - 3).map(clip);
-	const tail = all.slice(-2).map(clip);
-	return [...head, `… (${all.length - head.length - tail.length} more lines — choose "${CHOICE_VIEW_FULL}") …`, ...tail];
-}
-
-export function formatPrompt(e: Evaluation): string {
-	const lines: string[] = ["🔐 The agent wants to run a shell command:", ""];
-	for (const l of previewCommand(e.command)) lines.push(`  ${l}`);
-	lines.push("", "Approval needed because:");
-	const reasons = e.reasons.slice(0, PREVIEW_MAX_REASONS);
-	for (const r of reasons) lines.push(`  • ${r.length > PREVIEW_MAX_WIDTH ? `${r.slice(0, PREVIEW_MAX_WIDTH)} …` : r}`);
-	if (e.reasons.length > reasons.length) lines.push(`  • … and ${e.reasons.length - reasons.length} more`);
+export function promptBody(e: Evaluation): ScreenLine[] {
+	const lines: ScreenLine[] = [{ text: "🔐 The agent wants to run a shell command:", style: "title" }, { text: "" }];
+	for (const l of e.command.split("\n")) lines.push({ text: `  ${l}`, style: "code" });
+	if (e.segments.length > 0) {
+		lines.push({ text: "" }, { text: "What each part does:", style: "heading" });
+		for (const l of explainLines(e.segments)) lines.push({ text: `  • ${l}`, oneLine: true });
+	}
+	lines.push({ text: "" }, { text: "Approval needed because:", style: "heading" });
+	for (const r of e.reasons) lines.push({ text: `  • ${r}` });
 	if (e.gcp.length > 0) {
-		lines.push("", "GCP:");
+		lines.push({ text: "" }, { text: "GCP:", style: "heading" });
 		for (const t of e.gcp) {
-			if (t.protected) lines.push(`  ⚠️  WARNING: targets PROTECTED project "${t.project}"`);
-			lines.push(`  ${t.tool} ${t.verb} — ${t.kind}`);
-			lines.push(`    project: ${t.project}`);
-			lines.push(`    account: ${t.account}`);
+			if (t.protected) lines.push({ text: `  ⚠️  WARNING: targets PROTECTED project "${t.project}"`, style: "error" });
+			lines.push({ text: `  ${t.tool} ${t.verb} — ${t.kind}`, style: t.kind === "mutating" ? "warning" : undefined });
+			lines.push({ text: `    project: ${t.project}` });
+			lines.push({ text: `    account: ${t.account}` });
 		}
 	}
-	if (!e.allowAlways) lines.push("", '("Always allow" not offered: an allowlist rule would not change this decision.)');
-	lines.push("");
-	return lines.join("\n");
+	if (!e.allowAlways) {
+		lines.push({ text: "" }, { text: '("Always allow" not offered: an allowlist rule would not change this decision.)', style: "muted" });
+	}
+	return lines;
+}
+
+/** Plain-text prompt (used as the fallback when the custom TUI is unavailable). */
+export function formatPrompt(e: Evaluation): string {
+	return `${promptBody(e).map((l) => l.text).join("\n")}\n`;
+}
+
+export function mainScreen(e: Evaluation): Screen {
+	return {
+		body: promptBody(e),
+		choices: promptChoices(e).map((label) => ({ label, hint: MAIN_HINTS[label] })),
+		escape: CHOICE_DENY,
+		escapeHint: "deny",
+	};
+}
+
+export function ruleScreen(tokens: string[], candidates: string[], index: number, total: number): Screen {
+	const step = total > 1 ? ` (${index + 1} of ${total})` : "";
+	return {
+		body: [
+			{ text: `Rule to add${step} for:`, style: "title" },
+			{ text: "" },
+			{ text: `  ${tokens.join(" ")}`, style: "code" },
+			{ text: `  • ${explainSegment(tokens)}`, oneLine: true },
+			{ text: "" },
+			{ text: "A rule allows every command that starts with its words.", style: "muted" },
+		],
+		choices: [
+			...candidates.map((label) => ({ label, hint: describeRule(label, tokens) })),
+			{ label: CHOICE_BACK, hint: index === 0 ? "return to Allow once / Always allow / Deny" : "return to the previous rule" },
+			{ label: CHOICE_CANCEL_RULE, hint: "block this command" },
+		],
+		escape: CHOICE_BACK,
+		escapeHint: "back",
+	};
+}
+
+export type Decision =
+	| { action: "once" }
+	| { action: "always"; rules: string[] }
+	| { action: "deny"; reason: string; error?: string };
+
+/** Shows a screen and resolves with the chosen label (undefined = Escape). */
+export type AskScreen = (screen: Screen) => Promise<string | undefined>;
+
+/**
+ * Runs the approval dialog: main prompt, then (for "Always allow") one rule picker per
+ * unmatched segment. "← Back" in a rule picker returns to the previous step.
+ */
+export async function runApprovalFlow(e: Evaluation, ask: AskScreen): Promise<Decision> {
+	const denied: Decision = { action: "deny", reason: `User denied: ${e.command}` };
+	main: for (;;) {
+		const choice = (await ask(mainScreen(e))) ?? CHOICE_DENY;
+		if (choice === CHOICE_ALLOW_ONCE) return { action: "once" };
+		if (choice !== CHOICE_ALWAYS || !e.allowAlways) return denied;
+
+		const segments = e.unmatchedSegments;
+		const picked: string[] = [];
+		let i = 0;
+		while (i < segments.length) {
+			const candidates = suggestRules(segments[i]);
+			if (candidates.length === 0) {
+				return {
+					action: "deny",
+					reason: `User denied (no safe rule could be built): ${e.command}`,
+					error: `no safe rule can be built for: ${segments[i].join(" ")}`,
+				};
+			}
+			const pick = (await ask(ruleScreen(segments[i], candidates, i, segments.length))) ?? CHOICE_BACK;
+			if (pick === CHOICE_BACK) {
+				if (i === 0) continue main;
+				i--;
+				picked.length = i;
+				continue;
+			}
+			if (!candidates.includes(pick)) return { action: "deny", reason: `User denied (cancelled rule selection): ${e.command}` };
+			picked.length = i;
+			picked.push(pick);
+			i++;
+		}
+		return { action: "always", rules: picked };
+	}
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Scroll layout (pure)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Rows left for Pi's footer/status below the prompt. */
+const RESERVED_ROWS = 4;
+const MIN_VIEWPORT_ROWS = 3;
+
+/** Rows used by everything except the scrollable body. */
+export function chromeRows(choiceCount: number): number {
+	// top border, scroll indicator, blank, choices, blank, key help, bottom border
+	return 1 + 1 + 1 + choiceCount + 1 + 1 + 1;
+}
+
+export function viewportRows(terminalRows: number, choiceCount: number): number {
+	return Math.max(MIN_VIEWPORT_ROWS, terminalRows - RESERVED_ROWS - chromeRows(choiceCount));
+}
+
+export function clampScroll(top: number, contentRows: number, viewport: number): number {
+	return Math.max(0, Math.min(top, contentRows - viewport));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1037,24 +1584,139 @@ async function promptProjectApproval(ctx: ExtensionContext, eff: Effective): Pro
 	}
 }
 
-/** Ask which rule to save for each segment that is not allowlisted. Undefined = user cancelled. */
-async function pickRules(ctx: ExtensionContext, segments: string[][]): Promise<string[] | undefined> {
-	const picked: string[] = [];
-	for (const tokens of segments) {
-		const candidates = suggestRules(tokens);
-		if (candidates.length === 0) {
-			ctx.ui.notify(`bash-permissions: no safe rule can be built for: ${tokens.join(" ")}`, "error");
-			return undefined;
-		}
-		const cancel = "Cancel (deny)";
-		const choice = await ctx.ui.select(
-			`Rule to add for:\n\n  ${tokens.join(" ")}\n\nA rule allows every command that starts with these words.\n`,
-			[...candidates, cancel],
-		);
-		if (!choice || choice === cancel) return undefined;
-		picked.push(choice);
+type PiTui = typeof import("@earendil-works/pi-tui");
+let piTuiPromise: Promise<PiTui> | undefined;
+/** Loaded lazily so the pure code above can be tested with plain `node --test`. */
+function loadPiTui(): Promise<PiTui> {
+	piTuiPromise ??= import("@earendil-works/pi-tui");
+	return piTuiPromise;
+}
+
+/**
+ * Shows a Screen as a scrollable dialog: the body scrolls (PgUp/PgDn, Shift+↑↓, Home/End),
+ * the choices stay pinned below it. Resolves with the chosen label, or screen.escape on Escape.
+ */
+function showScreen(ctx: ExtensionContext, screen: Screen, tuiLib: PiTui): Promise<string | undefined> {
+	const { matchesKey, truncateToWidth, wrapTextWithAnsi } = tuiLib;
+	return ctx.ui.custom<string | undefined>(
+		(tui, theme, keybindings, done) => {
+			let selected = 0;
+			let top = 0;
+			let viewport = MIN_VIEWPORT_ROWS;
+			let cached: { width: number; rows: number; lines: string[] } | undefined;
+			let bodyCache: { width: number; lines: string[] } | undefined;
+
+			const paint = (style: LineStyle | undefined, s: string): string => {
+				switch (style) {
+					case "title":
+						return theme.bold(theme.fg("accent", s));
+					case "heading":
+						return theme.bold(s);
+					case "muted":
+						return theme.fg("muted", s);
+					case "warning":
+						return theme.fg("warning", s);
+					case "error":
+						return theme.bold(theme.fg("error", s));
+					default:
+						return s;
+				}
+			};
+
+			/** Body lines wrapped (or cut, for oneLine) to the width; styled after wrapping. */
+			const bodyLines = (width: number): string[] => {
+				if (bodyCache?.width === width) return bodyCache.lines;
+				const out: string[] = [];
+				for (const line of screen.body) {
+					if (line.oneLine || line.text === "") {
+						out.push(truncateToWidth(paint(line.style, line.text), width));
+						continue;
+					}
+					const indent = (/^\s*/.exec(line.text)?.[0] ?? "").slice(0, Math.floor(width / 2));
+					const rest = line.text.slice(indent.length);
+					const cont = indent + (rest.startsWith("• ") ? "  " : "");
+					const pieces = wrapTextWithAnsi(rest, Math.max(1, width - cont.length));
+					pieces.forEach((p, k) => out.push(truncateToWidth(paint(line.style, (k === 0 ? indent : cont) + p), width)));
+				}
+				bodyCache = { width, lines: out };
+				return out;
+			};
+
+			const render = (width: number): string[] => {
+				const rows = tui.terminal.rows;
+				if (cached && cached.width === width && cached.rows === rows) return cached.lines;
+				const body = bodyLines(width);
+				const maxViewport = viewportRows(rows, screen.choices.length);
+				const scrollable = body.length > maxViewport;
+				viewport = scrollable ? maxViewport : body.length;
+				top = clampScroll(top, body.length, viewport);
+
+				const border = theme.fg("accent", "─".repeat(Math.max(1, width)));
+				const lines: string[] = [border, ...body.slice(top, top + viewport)];
+				if (scrollable) {
+					const below = body.length - top - viewport;
+					const where = `${top > 0 ? `↑ ${top} more above` : "top"} · ${below > 0 ? `↓ ${below} more below` : "end"}`;
+					lines.push(truncateToWidth(theme.fg("dim", `  ── ${where} ──`), width));
+				}
+				lines.push("");
+				const labelWidth = Math.max(...screen.choices.map((c) => c.label.length));
+				screen.choices.forEach((c, idx) => {
+					const isSel = idx === selected;
+					const label = isSel ? theme.fg("accent", `→ ${c.label.padEnd(labelWidth)}`) : `  ${c.label.padEnd(labelWidth)}`;
+					const hint = c.hint ? theme.fg("dim", `  ${c.hint}`) : "";
+					lines.push(truncateToWidth(label + hint, width));
+				});
+				lines.push("");
+				const scrollHelp = scrollable ? "PgUp/PgDn or Shift+↑↓ scroll  Home/End  " : "";
+				lines.push(truncateToWidth(theme.fg("dim", `↑↓ choose  enter select  ${scrollHelp}esc ${screen.escapeHint}`), width));
+				lines.push(border);
+				cached = { width, rows, lines };
+				return lines;
+			};
+
+			const handleInput = (data: string): void => {
+				const n = screen.choices.length;
+				if (keybindings.matches(data, "tui.select.pageUp") || matchesKey(data, "pageUp")) top -= Math.max(1, viewport - 1);
+				else if (keybindings.matches(data, "tui.select.pageDown") || matchesKey(data, "pageDown")) top += Math.max(1, viewport - 1);
+				else if (matchesKey(data, "shift+up")) top -= 1;
+				else if (matchesKey(data, "shift+down")) top += 1;
+				else if (matchesKey(data, "home")) top = 0;
+				else if (matchesKey(data, "end")) top = Number.MAX_SAFE_INTEGER;
+				else if (keybindings.matches(data, "tui.select.up")) selected = (selected - 1 + n) % n;
+				else if (keybindings.matches(data, "tui.select.down")) selected = (selected + 1) % n;
+				else if (keybindings.matches(data, "tui.select.confirm")) return done(screen.choices[selected].label);
+				else if (keybindings.matches(data, "tui.select.cancel")) return done(screen.escape);
+				else return;
+				cached = undefined; // top is clamped in render()
+				tui.requestRender();
+			};
+
+			return {
+				render,
+				handleInput,
+				invalidate: () => {
+					cached = undefined;
+					bodyCache = undefined;
+				},
+			};
+		},
+		{ blocked: { kind: "permission", message: "Approve shell command?" } },
+	);
+}
+
+/** Scrollable dialog, falling back to the plain select dialog if the TUI library can't load. */
+async function askScreen(ctx: ExtensionContext, screen: Screen): Promise<string | undefined> {
+	let tuiLib: PiTui | undefined;
+	try {
+		tuiLib = await loadPiTui();
+	} catch {
+		tuiLib = undefined;
 	}
-	return picked;
+	if (tuiLib && typeof ctx.ui.custom === "function") return showScreen(ctx, screen, tuiLib);
+	const text = `${screen.body.map((l) => l.text).join("\n")}\n`;
+	const labels = screen.choices.map((c) => (c.hint ? `${c.label} — ${c.hint}` : c.label));
+	const picked = await ctx.ui.select(text, labels);
+	return picked === undefined ? undefined : screen.choices[labels.indexOf(picked)]?.label;
 }
 
 type ToolCallResult = { block: true; reason: string } | undefined;
@@ -1079,19 +1741,10 @@ async function gateBash(input: unknown, ctx: ExtensionContext): Promise<ToolCall
 		};
 	}
 
-	let choice: string | undefined;
-	for (;;) {
-		choice = await ctx.ui.select(formatPrompt(evaluation), promptChoices(evaluation));
-		if (choice !== CHOICE_VIEW_FULL) break;
-		// Read-only view: edits made here are ignored; the original command is what runs.
-		await ctx.ui.editor("Full command (read-only — edits are ignored; close to return to the prompt)", command);
-	}
-
-	if (choice === CHOICE_ALLOW_ONCE) return undefined;
-
-	if (choice === CHOICE_ALWAYS && evaluation.allowAlways) {
-		const rules = await pickRules(ctx, evaluation.unmatchedSegments);
-		if (!rules) return { block: true, reason: `User denied (cancelled rule selection): ${command}` };
+	const decision = await runApprovalFlow(evaluation, (screen) => askScreen(ctx, screen));
+	if (decision.action === "once") return undefined;
+	if (decision.action === "always") {
+		const rules = decision.rules;
 		try {
 			updateAllowRules(GLOBAL_CONFIG_PATH, (allow) => [...allow, ...rules]);
 			ctx.ui.notify(`bash-permissions: added ${rules.map((r) => `"${r}"`).join(", ")} to ${GLOBAL_CONFIG_PATH}`, "info");
@@ -1101,8 +1754,8 @@ async function gateBash(input: unknown, ctx: ExtensionContext): Promise<ToolCall
 		}
 		return undefined;
 	}
-
-	return { block: true, reason: `User denied: ${command}` };
+	if (decision.error) ctx.ui.notify(`bash-permissions: ${decision.error}`, "error");
+	return { block: true, reason: decision.reason };
 }
 
 async function permissionsCommand(ctx: ExtensionContext): Promise<void> {

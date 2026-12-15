@@ -5,10 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import bashPermissions, {
+	CHOICE_ALLOW_ONCE,
 	CHOICE_ALWAYS,
-	CHOICE_VIEW_FULL,
-	PREVIEW_MAX_LINES,
+	CHOICE_BACK,
+	CHOICE_CANCEL_RULE,
+	CHOICE_DENY,
+	clampScroll,
 	classifyGcpCommand,
+	describeRule,
+	explainSegment,
+	mainScreen,
+	runApprovalFlow,
+	viewportRows,
 	evaluateCommand,
 	formatPrompt,
 	makeLocalGcpResolver,
@@ -21,6 +29,7 @@ import bashPermissions, {
 	updateAllowRules,
 	type GcpDefaultsResolver,
 	type PermissionsConfig,
+	type Screen,
 } from "./index.ts";
 
 const resolver: GcpDefaultsResolver = () => ({ project: "dev-proj", account: "me@example.com" });
@@ -337,30 +346,130 @@ describe("auto mode", () => {
 	});
 });
 
-describe("prompt preview", () => {
+describe("prompt body", () => {
 	const config: PermissionsConfig = { allow: [], protectedProjects: [] };
 
-	it("short command: shown in full, no View full option", () => {
-		const e = decide("echo hi", config);
-		assert.match(formatPrompt(e), /echo hi/);
-		assert.ok(!promptChoices(e).includes(CHOICE_VIEW_FULL));
-	});
-
-	it("long command: preview is capped and View full is offered", () => {
+	it("shows the whole command, even when long (the dialog scrolls instead of clipping)", () => {
 		const body = Array.from({ length: 80 }, (_, i) => `line${i}`).join("\n");
 		const e = decide(`python3 - <<'EOF'\n${body}\nEOF`, config);
 		const text = formatPrompt(e);
-		const shown = text.split("\n").filter((l) => /^  line\d+$/.test(l));
-		assert.ok(shown.length < PREVIEW_MAX_LINES, `showed ${shown.length} lines`);
-		assert.match(text, /more lines/);
-		assert.match(text, /EOF/); // tail is visible
-		assert.ok(promptChoices(e).includes(CHOICE_VIEW_FULL));
-		assert.equal(promptChoices(e)[0], "Allow once");
+		for (let i = 0; i < 80; i++) assert.ok(text.includes(`  line${i}\n`), `line${i}`);
+		assert.equal(promptChoices(e)[0], CHOICE_ALLOW_ONCE);
 	});
 
-	it("very wide single line is clipped", () => {
-		const e = decide(`echo ${"x".repeat(500)}`, config);
-		assert.ok(formatPrompt(e).split("\n").every((l) => l.length < 200));
-		assert.ok(promptChoices(e).includes(CHOICE_VIEW_FULL));
+	it("explains each segment on its own line", () => {
+		const e = decide("ls -la && rm -rf build | wc -l", config);
+		const lines = mainScreen(e).body.filter((l) => l.oneLine).map((l) => l.text);
+		assert.equal(lines.length, 3);
+		assert.match(lines[0], /ls -la — list files and folders/);
+		assert.match(lines[1], /rm -rf build — delete files or folders \(recursive, forced\)/);
+		assert.match(lines[2], /wc -l — count lines/);
+		assert.ok(lines.every((l) => !l.includes("\n")));
+	});
+
+	it("every main choice has a one-line hint", () => {
+		for (const c of mainScreen(decide("echo hi", config)).choices) assert.ok(c.hint && !c.hint.includes("\n"), c.label);
+	});
+});
+
+describe("explainSegment", () => {
+	const cases: [string, RegExp][] = [
+		["unset VIRTUAL_ENV", /remove a shell variable/],
+		["git status -s", /version control: show changed files/],
+		["git push --force origin main", /upload commits.*forced/],
+		["terraform apply -auto-approve", /change real infrastructure.*auto-confirms/],
+		["uv sync --locked", /install the locked dependencies/],
+		["sudo rm -rf /tmp/x", /^run as root: delete files or folders/],
+		["timeout 5 curl https://x", /^run with a time limit: transfer data/],
+		["FOO=1 npm test", /run the project's tests \(with FOO set\)/],
+		["FOO=1", /set shell variable FOO/],
+		["/usr/bin/sed -i s/a/b/ f", /edits files in place/],
+		["gcloud compute instances list", /Google Cloud CLI: compute instances list \(read-only\)/],
+		["gcloud compute instances delete vm", /may change cloud resources/],
+		["frobnicate --now", /"frobnicate": no built-in description/],
+	];
+	for (const [cmd, re] of cases) {
+		it(cmd, () => assert.match(explainSegment(parseCommand(cmd).segments[0]), re));
+	}
+});
+
+describe("describeRule", () => {
+	const tokens = ["unset", "VIRTUAL_ENV"];
+	it("exact vs broad", () => {
+		assert.match(describeRule("unset VIRTUAL_ENV", tokens), /only this exact command/);
+		assert.match(describeRule("unset", tokens), /every "unset" command/);
+		assert.match(describeRule("git push", ["git", "push", "origin"]), /every command starting with "git push"/);
+	});
+});
+
+describe("approval flow (Back navigation)", () => {
+	const config: PermissionsConfig = { allow: [], protectedProjects: [] };
+
+	/** Answers screens from a script and records which screen was shown. */
+	function scripted(answers: (string | undefined)[]) {
+		const shown: string[] = [];
+		const ask = async (s: Screen) => {
+			shown.push(s.choices.some((c) => c.label === CHOICE_ALLOW_ONCE) ? "main" : `rule:${s.body[2].text.trim()}`);
+			assert.ok(answers.length > 0, `unexpected extra screen: ${shown.at(-1)}`);
+			return answers.shift();
+		};
+		return { ask, shown };
+	}
+
+	it("Back from the rule picker returns to the main prompt, then Allow once", async () => {
+		const { ask, shown } = scripted([CHOICE_ALWAYS, CHOICE_BACK, CHOICE_ALLOW_ONCE]);
+		const d = await runApprovalFlow(decide("unset VIRTUAL_ENV", config), ask);
+		assert.deepEqual(d, { action: "once" });
+		assert.deepEqual(shown, ["main", "rule:unset VIRTUAL_ENV", "main"]);
+	});
+
+	it("Escape in the rule picker also goes back", async () => {
+		const { ask, shown } = scripted([CHOICE_ALWAYS, undefined, CHOICE_DENY]);
+		const d = await runApprovalFlow(decide("unset VIRTUAL_ENV", config), ask);
+		assert.equal(d.action, "deny");
+		assert.deepEqual(shown, ["main", "rule:unset VIRTUAL_ENV", "main"]);
+	});
+
+	it("Back then Always allow again saves the newly picked rule", async () => {
+		const { ask } = scripted([CHOICE_ALWAYS, CHOICE_BACK, CHOICE_ALWAYS, "unset"]);
+		assert.deepEqual(await runApprovalFlow(decide("unset VIRTUAL_ENV", config), ask), { action: "always", rules: ["unset"] });
+	});
+
+	it("with several segments, Back steps to the previous rule and replaces it", async () => {
+		const { ask, shown } = scripted([CHOICE_ALWAYS, "ls -la", CHOICE_BACK, "ls", "wc"]);
+		const d = await runApprovalFlow(decide("ls -la | wc -l", config), ask);
+		assert.deepEqual(d, { action: "always", rules: ["ls", "wc"] });
+		assert.deepEqual(shown, ["main", "rule:ls -la", "rule:wc -l", "rule:ls -la", "rule:wc -l"]);
+	});
+
+	it("Cancel (deny) in the rule picker denies", async () => {
+		const { ask } = scripted([CHOICE_ALWAYS, CHOICE_CANCEL_RULE]);
+		const d = await runApprovalFlow(decide("unset VIRTUAL_ENV", config), ask);
+		assert.equal(d.action, "deny");
+	});
+
+	it("Escape on the main prompt denies", async () => {
+		const { ask } = scripted([undefined]);
+		assert.equal((await runApprovalFlow(decide("unset VIRTUAL_ENV", config), ask)).action, "deny");
+	});
+
+	it("Always allow is ignored when it is not offered", async () => {
+		const { ask } = scripted([CHOICE_ALWAYS]);
+		const e = decide("echo $(whoami)", config);
+		assert.equal(e.allowAlways, false);
+		assert.equal((await runApprovalFlow(e, ask)).action, "deny");
+	});
+});
+
+describe("scroll layout", () => {
+	it("viewport leaves room for chrome and never goes below 3 rows", () => {
+		assert.equal(viewportRows(40, 3), 40 - 4 - 9);
+		assert.equal(viewportRows(10, 3), 3);
+	});
+
+	it("clampScroll keeps the window inside the content", () => {
+		assert.equal(clampScroll(-5, 100, 10), 0);
+		assert.equal(clampScroll(500, 100, 10), 90);
+		assert.equal(clampScroll(5, 4, 10), 0);
 	});
 });
