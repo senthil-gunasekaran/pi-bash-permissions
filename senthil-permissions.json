@@ -1,0 +1,39 @@
+{
+  "gcp": {
+    "protectedProjects": []
+  },
+  "allow": [
+    "ls",
+    "grep",
+    "head",
+    "cat",
+    "sed",
+    "which",
+    "node",
+    "cd",
+    "gh pr view",
+    "gh pr diff",
+    "gh pr checkout",
+    "git status",
+    "git diff",
+    "git log",
+    "terraform init",
+    "terraform validate",
+    "terraform test",
+    "terraform plan",
+    "gh pr list --state open --limit 100 --json number,title,author,isDraft,createdAt,updatedAt,headRefName,labels,reviewDecision,mergeable",
+    "echo ---",
+    "gcloud config list",
+    "gcloud auth list",
+    "do echo",
+    "curl",
+    "python3",
+    "done",
+    "wc",
+    "echo",
+    "cp ~/.pi/agent/permissions.json",
+    "test -e ~/.Trash/bash-permissions-WelcomeScreen-old",
+    "find",
+    "sort"
+  ]
+}
