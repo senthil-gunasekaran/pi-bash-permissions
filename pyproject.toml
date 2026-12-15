@@ -1,0 +1,19 @@
+[project]
+name = "pi-bash-permissions"
+version = "0.1.0"
+description = "Pi extension that requires approval for shell commands (Python env is dev tooling only)"
+readme = "README.md"
+authors = [
+    { name = "senthil.gunasekaran", email = "senthil.gunasekaran@qodea.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = [
+    "detect-secrets>=1.5.0",
+]
+
+[tool.uv]
+# This repo is a TypeScript Pi extension; uv only manages dev tooling.
+package = false

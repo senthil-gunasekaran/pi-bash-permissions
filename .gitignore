@@ -1,3 +1,9 @@
 node_modules/
 .DS_Store
 *.tmp
+.idea/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
