@@ -1,0 +1,17 @@
+{
+  "allow": [
+    "git status",
+    "git diff",
+    "git log",
+    "ls",
+    "pwd",
+    "npm test",
+    "gcloud projects list",
+    "gcloud config list",
+    "gcloud auth list",
+    "gcloud compute instances"
+  ],
+  "gcp": {
+    "protectedProjects": ["acme-prod"]
+  }
+}
